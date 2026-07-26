@@ -76,6 +76,51 @@ impl Aggregator {
         v
     }
 
+    /// Topics ranked by acceleration rather than raw count: splits the rolling
+    /// window in half at its midpoint and compares each topic's rate (count /
+    /// half-window seconds) in the recent half against the older half. A topic
+    /// that's flat at a high count scores ~0; a topic that just started
+    /// appearing scores high even if its total count is still small — that's
+    /// the point, it surfaces topics as they start heating up rather than
+    /// only after they've accumulated enough volume to top the raw-count list.
+    pub fn accelerating(&self, top_n: usize) -> Vec<(String, u64, f64)> {
+        let latest_ts = match self.history.back() {
+            Some((ts, _)) => *ts,
+            None => return Vec::new(),
+        };
+        let half_ms = (self.window_ms / 2).max(1);
+        let mid_cutoff = latest_ts - half_ms;
+        let half_secs = (half_ms as f64 / 1000.0).max(0.001);
+
+        let mut recent: HashMap<&str, u64> = HashMap::new();
+        let mut older: HashMap<&str, u64> = HashMap::new();
+        for (ts, tokens) in &self.history {
+            let bucket = if *ts >= mid_cutoff { &mut recent } else { &mut older };
+            for t in tokens {
+                *bucket.entry(t.as_str()).or_insert(0) += 1;
+            }
+        }
+
+        let mut scored: Vec<(String, u64, f64)> = self
+            .counts
+            .iter()
+            .map(|(topic, &total)| {
+                let r = *recent.get(topic.as_str()).unwrap_or(&0);
+                let o = *older.get(topic.as_str()).unwrap_or(&0);
+                let velocity = (r as f64 / half_secs) - (o as f64 / half_secs);
+                (topic.clone(), total, velocity)
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scored.truncate(top_n);
+        scored
+    }
+
     /// Items currently inside the rolling window, expressed as an approximate rate.
     pub fn rate_per_sec(&self) -> f64 {
         if self.window_ms <= 0 {
@@ -188,6 +233,37 @@ mod tests {
             });
         }
         assert_eq!(agg.total_ingested(), 5);
+    }
+
+    #[test]
+    fn accelerating_ranks_a_newly_emerging_topic_above_a_flat_high_count_topic() {
+        let mut agg = Aggregator::new(10_000);
+        // "steady" appears throughout the window at a constant rate.
+        for ts in [0, 2_000, 4_000, 6_000, 8_000, 9_000] {
+            agg.ingest(&IngestedItem {
+                text: "steady".into(),
+                ts_ms: ts,
+            });
+        }
+        // "burst" only shows up in the recent half of the window.
+        for ts in [6_500, 7_000, 7_500, 8_500, 9_500] {
+            agg.ingest(&IngestedItem {
+                text: "burst".into(),
+                ts_ms: ts,
+            });
+        }
+        let top = agg.accelerating(5);
+        let burst_rank = top.iter().position(|(w, _, _)| w == "burst").unwrap();
+        let steady_rank = top.iter().position(|(w, _, _)| w == "steady").unwrap();
+        assert!(burst_rank < steady_rank);
+        let (_, _, burst_velocity) = top[burst_rank];
+        assert!(burst_velocity > 0.0);
+    }
+
+    #[test]
+    fn accelerating_on_empty_history_returns_no_topics() {
+        let agg = Aggregator::new(10_000);
+        assert!(agg.accelerating(5).is_empty());
     }
 
     #[test]

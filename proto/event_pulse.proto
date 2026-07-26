@@ -13,6 +13,9 @@ message EventPulseRequest {
 message TrendingTopic {
   string topic = 1;
   uint64 count = 2;
+  double velocity = 3;  // tokens/sec in the recent half of the trending window minus tokens/sec
+                         // in the older half — positive means the topic is accelerating, not just
+                         // frequent. 0 in the `trending` list (unset there), populated in `accelerating`.
 }
 
 message PulseEvent {
@@ -34,6 +37,9 @@ message PulseBatch {
   string error = 7;
   uint64 duplicates_dropped = 8;  // events discarded by the idempotency-key dedup filter
   double avg_sentiment_score = 9; // mean sentiment_score across this batch's events
+  repeated TrendingTopic accelerating = 10; // same window as `trending`, but ranked by velocity —
+                                             // surfaces topics that are heating up, even ones with a
+                                             // low absolute count so far
 }
 
 service EventPulseService {
