@@ -1,4 +1,5 @@
 pub mod bluesky;
+pub mod massive_stocks;
 pub mod stackoverflow;
 pub mod wikipedia;
 
