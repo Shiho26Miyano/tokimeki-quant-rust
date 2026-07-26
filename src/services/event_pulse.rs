@@ -67,6 +67,33 @@ fn avg_sentiment_score(events: &[PulseEvent]) -> f64 {
     events.iter().map(|e| e.sentiment_score as f64).sum::<f64>() / events.len() as f64
 }
 
+fn trending_topics(aggregator: &Aggregator, top_n: usize) -> Vec<TrendingTopic> {
+    aggregator
+        .trending(top_n)
+        .into_iter()
+        .map(|(topic, count)| TrendingTopic {
+            topic,
+            count,
+            velocity: 0.0,
+        })
+        .collect()
+}
+
+/// Same window as `trending_topics`, ranked by acceleration instead of raw
+/// count — see `Aggregator::accelerating` for the recent-half-vs-older-half
+/// rate comparison this is built on.
+fn accelerating_topics(aggregator: &Aggregator, top_n: usize) -> Vec<TrendingTopic> {
+    aggregator
+        .accelerating(top_n)
+        .into_iter()
+        .map(|(topic, count, velocity)| TrendingTopic {
+            topic,
+            count,
+            velocity,
+        })
+        .collect()
+}
+
 async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch, Status>>) {
     let wanted: Vec<String> = if req.sources.is_empty() {
         vec!["bluesky".to_string(), "wikipedia".to_string()]
@@ -158,11 +185,8 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                 // Eager flush so the UI lights up without waiting for the next timer tick.
                 if batch_events.len() >= 8 {
                     batch_seq += 1;
-                    let trending = aggregator
-                        .trending(top_n)
-                        .into_iter()
-                        .map(|(topic, count)| TrendingTopic { topic, count })
-                        .collect();
+                    let trending = trending_topics(&aggregator, top_n);
+                    let accelerating = accelerating_topics(&aggregator, top_n);
                     let elapsed_s = start.elapsed().as_secs_f64().max(0.001);
                     let events = std::mem::take(&mut batch_events);
                     let avg_sentiment_score = avg_sentiment_score(&events);
@@ -176,6 +200,7 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                         error: String::new(),
                         duplicates_dropped,
                         avg_sentiment_score,
+                        accelerating,
                     };
                     if tx.send(Ok(batch)).await.is_err() {
                         return;
@@ -184,11 +209,8 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
             }
             _ = ticker.tick() => {
                 batch_seq += 1;
-                let trending = aggregator
-                    .trending(top_n)
-                    .into_iter()
-                    .map(|(topic, count)| TrendingTopic { topic, count })
-                    .collect();
+                let trending = trending_topics(&aggregator, top_n);
+                let accelerating = accelerating_topics(&aggregator, top_n);
                 let elapsed_s = start.elapsed().as_secs_f64().max(0.001);
                 let events = std::mem::take(&mut batch_events);
                 let avg_sentiment_score = avg_sentiment_score(&events);
@@ -202,6 +224,7 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                     error: String::new(),
                     duplicates_dropped,
                     avg_sentiment_score,
+                    accelerating,
                 };
                 if tx.send(Ok(batch)).await.is_err() {
                     return; // client disconnected — AbortOnDrop cleans up the source tasks
@@ -222,6 +245,7 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
         error: String::new(),
         duplicates_dropped,
         avg_sentiment_score: final_avg_sentiment_score,
+        accelerating: vec![],
     };
     let _ = tx.send(Ok(final_batch)).await;
 }
