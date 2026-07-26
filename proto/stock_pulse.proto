@@ -1,0 +1,43 @@
+syntax = "proto3";
+package stock_pulse;
+option java_package = "com.tokimeki.stockpulse.proto";
+option java_multiple_files = true;
+
+message StockPulseRequest {
+  repeated string symbols  = 1; // e.g. ["AAPL","MSFT","TSLA"]; required, no default universe
+  string feed               = 2; // "AM" (per-minute bars) | "A" (per-second bars); default "AM"
+  int32  sma_window         = 3; // bars in the simple moving average; default 20
+  int32  rsi_window         = 4; // bars in the Wilder RSI calculation; default 14
+  int32  top_n              = 5; // size of the gainers/losers leaderboard; default 5
+  int32  max_bars           = 6; // 0 = unbounded, run until client disconnects
+}
+
+message SymbolMetrics {
+  string symbol               = 1;
+  double last_price           = 2;
+  double sma                  = 3; // simple moving average over sma_window bars (partial average while warming up)
+  double rsi                  = 4; // 0 until rsi_window bars have accumulated
+  double volume                = 5; // this bar's volume
+  double volume_ratio          = 6; // this bar's volume / rolling average volume over sma_window bars
+  double pct_change_session    = 7; // % change vs the first bar seen this session
+  int64  ts_ms                 = 8;
+}
+
+message Mover {
+  string symbol = 1;
+  double pct_change_session = 2;
+}
+
+message StockPulseBatch {
+  uint64 batch_seq              = 1;
+  repeated SymbolMetrics updates = 2; // symbols with a new bar since the last batch
+  repeated Mover gainers          = 3; // ranked by pct_change_session, descending
+  repeated Mover losers           = 4; // ranked by pct_change_session, ascending
+  uint64 total_bars_ingested      = 5;
+  bool   is_final                 = 6;
+  string error                    = 7;
+}
+
+service StockPulseService {
+  rpc RunStockPulse (StockPulseRequest) returns (stream StockPulseBatch);
+}

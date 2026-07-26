@@ -25,3 +25,7 @@ pub mod payment_auth_arena {
 pub mod event_pulse {
     tonic::include_proto!("event_pulse");
 }
+
+pub mod stock_pulse {
+    tonic::include_proto!("stock_pulse");
+}
