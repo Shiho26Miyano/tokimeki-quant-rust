@@ -7,7 +7,9 @@ High-performance gRPC quantitative engine in Rust:
 - **BenchmarkModelsService** — rolling correlation/covariance/regression, Sharpe, decomposition, PCA
 - **OrderBookArenaService** — arena-based limit order book matching engine
 - **PaymentAuthArenaService** — deterministic fraud-scoring rule engine
-- **EventPulseService** — live firehose ingestion (Wikipedia EventStreams, Bluesky Jetstream, Stack Overflow's recent-questions feed) with streaming trending-topic aggregation. This is the only service that makes outbound network calls — it needs egress to `stream.wikimedia.org`, `jetstream2.us-east.bsky.network`, and `stackoverflow.com` to do anything useful. Stack Overflow has no push transport, so that source polls the feed every 30s instead of holding a persistent connection.
+- **EventPulseService** — live firehose ingestion (Wikipedia EventStreams, Bluesky Jetstream, Stack Overflow's recent-questions feed) with streaming trending-topic aggregation **and inline sentiment scoring**. This is the only service that makes outbound network calls — it needs egress to `stream.wikimedia.org`, `jetstream2.us-east.bsky.network`, and `stackoverflow.com` to do anything useful. Stack Overflow has no push transport, so that source polls the feed every 30s instead of holding a persistent connection.
+
+  Every ingested item is scored by a bag-of-words Naive Bayes classifier (`src/engines/sentiment.rs`) trained once at process start from a ~200-example embedded dataset (`src/engines/sentiment_data.rs`) — no model download, no ONNX/candle runtime, no external inference API, no per-event network call or token cost. Each `PulseEvent` carries `sentiment` (`positive`/`neutral`/`negative`) and `sentiment_score`; each `PulseBatch` carries `avg_sentiment_score`. This is deliberately a lightweight linear model, not a transformer — the point being demonstrated is that training and inference can live in the same low-latency Rust process as the streaming ingestion itself, with predictable cost regardless of firehose volume.
 
 ## Build & Run
 
