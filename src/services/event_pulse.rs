@@ -1,4 +1,5 @@
 use crate::engines::event_pulse::{Aggregator, Deduper, IngestedItem};
+use crate::engines::sentiment;
 use crate::event_pulse::{EventPulseRequest, PulseBatch, PulseEvent, TrendingTopic};
 use crate::sources::{self, RawEvent};
 use std::time::{Duration, Instant};
@@ -54,6 +55,16 @@ async fn send_error(tx: &mpsc::Sender<Result<PulseBatch, Status>>, msg: String) 
         ..Default::default()
     };
     let _ = tx.send(Ok(evt)).await;
+}
+
+/// Mean `sentiment_score` across a batch's events — a real-time signal
+/// computed for free off the per-event scores that were already produced by
+/// the classifier's hot-path inline call, no extra pass over the firehose.
+fn avg_sentiment_score(events: &[PulseEvent]) -> f64 {
+    if events.is_empty() {
+        return 0.0;
+    }
+    events.iter().map(|e| e.sentiment_score as f64).sum::<f64>() / events.len() as f64
 }
 
 async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch, Status>>) {
@@ -132,11 +143,14 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                     continue; // redelivered event — already counted, don't count or forward it again
                 }
                 aggregator.ingest(&IngestedItem { text: raw.summary.clone(), ts_ms: raw.ts_ms });
+                let (label, sentiment_score) = sentiment::classify(&raw.summary);
                 batch_events.push(PulseEvent {
                     source: raw.source.to_string(),
                     kind: raw.kind,
                     summary: raw.summary,
                     ts_ms: raw.ts_ms,
+                    sentiment: label.as_str().to_string(),
+                    sentiment_score,
                 });
                 if aggregator.total_ingested() >= max_events {
                     break;
@@ -150,15 +164,18 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                         .map(|(topic, count)| TrendingTopic { topic, count })
                         .collect();
                     let elapsed_s = start.elapsed().as_secs_f64().max(0.001);
+                    let events = std::mem::take(&mut batch_events);
+                    let avg_sentiment_score = avg_sentiment_score(&events);
                     let batch = PulseBatch {
                         batch_seq,
-                        events: std::mem::take(&mut batch_events),
+                        events,
                         trending,
                         current_rate_per_sec: aggregator.total_ingested() as f64 / elapsed_s,
                         total_ingested: aggregator.total_ingested(),
                         is_final: false,
                         error: String::new(),
                         duplicates_dropped,
+                        avg_sentiment_score,
                     };
                     if tx.send(Ok(batch)).await.is_err() {
                         return;
@@ -173,15 +190,18 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                     .map(|(topic, count)| TrendingTopic { topic, count })
                     .collect();
                 let elapsed_s = start.elapsed().as_secs_f64().max(0.001);
+                let events = std::mem::take(&mut batch_events);
+                let avg_sentiment_score = avg_sentiment_score(&events);
                 let batch = PulseBatch {
                     batch_seq,
-                    events: std::mem::take(&mut batch_events),
+                    events,
                     trending,
                     current_rate_per_sec: aggregator.total_ingested() as f64 / elapsed_s,
                     total_ingested: aggregator.total_ingested(),
                     is_final: false,
                     error: String::new(),
                     duplicates_dropped,
+                    avg_sentiment_score,
                 };
                 if tx.send(Ok(batch)).await.is_err() {
                     return; // client disconnected — AbortOnDrop cleans up the source tasks
@@ -190,15 +210,18 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
         }
     }
 
+    let final_events = std::mem::take(&mut batch_events);
+    let final_avg_sentiment_score = avg_sentiment_score(&final_events);
     let final_batch = PulseBatch {
         batch_seq: batch_seq + 1,
-        events: std::mem::take(&mut batch_events),
+        events: final_events,
         trending: vec![],
         current_rate_per_sec: 0.0,
         total_ingested: aggregator.total_ingested(),
         is_final: true,
         error: String::new(),
         duplicates_dropped,
+        avg_sentiment_score: final_avg_sentiment_score,
     };
     let _ = tx.send(Ok(final_batch)).await;
 }

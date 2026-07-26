@@ -20,6 +20,8 @@ message PulseEvent {
   string kind   = 2;  // "post" | "edit" | "question"
   string summary = 3;
   int64  ts_ms  = 4;
+  string sentiment = 5;        // "positive" | "neutral" | "negative" — scored in-process by a Naive Bayes classifier, no external API call
+  float  sentiment_score = 6;  // normalized log-odds; sign = polarity, magnitude ~ confidence
 }
 
 message PulseBatch {
@@ -31,6 +33,7 @@ message PulseBatch {
   bool   is_final = 6;
   string error = 7;
   uint64 duplicates_dropped = 8;  // events discarded by the idempotency-key dedup filter
+  double avg_sentiment_score = 9; // mean sentiment_score across this batch's events
 }
 
 service EventPulseService {
