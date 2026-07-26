@@ -32,13 +32,14 @@ pub async fn run(tx: Sender<RawEvent>) {
                         }
                     }
                     seen.insert(id.clone());
-                    seen_order.push_back(id);
+                    seen_order.push_back(id.clone());
 
                     let evt = RawEvent {
                         source: "stackoverflow",
                         kind: "question".to_string(),
                         summary,
                         ts_ms: super::now_ms(),
+                        id,
                     };
                     if tx.send(evt).await.is_err() {
                         return; // receiver gone, nothing left to do

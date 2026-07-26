@@ -65,12 +65,28 @@ fn parse_frame(frame: &str) -> Option<RawEvent> {
         .and_then(|x| x.as_str())
         .filter(|c| !c.is_empty())
         .unwrap_or("(no summary)");
+    let revision = v
+        .get("revision")
+        .and_then(|r| r.get("new"))
+        .and_then(|x| x.as_i64());
+
+    // Wikimedia assigns a UUID per event under `meta.id`; EventStreams' own docs
+    // note duplicates are possible on reconnect, so this is the idempotency key.
+    // Fall back to a deterministic key from fields that identify the same edit
+    // if `meta.id` is ever absent, rather than treating the event as unkeyable.
+    let id = v
+        .get("meta")
+        .and_then(|m| m.get("id"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{wiki}:{title}:{user}:{revision:?}"));
 
     Some(RawEvent {
         source: "wikipedia",
         kind: "edit".to_string(),
         summary: format!("[{wiki}] {title} \u{2014} {user}: {comment}"),
         ts_ms: super::now_ms(),
+        id,
     })
 }
 
@@ -80,11 +96,12 @@ mod tests {
 
     #[test]
     fn parses_a_realistic_recentchange_frame() {
-        let frame = "event: message\nid: 123\ndata: {\"$schema\":\"/mediawiki/recentchange/1.0.0\",\"wiki\":\"enwiki\",\"title\":\"Example page\",\"user\":\"SomeUser\",\"comment\":\"Fixed typo\",\"type\":\"edit\"}";
+        let frame = "event: message\nid: 123\ndata: {\"$schema\":\"/mediawiki/recentchange/1.0.0\",\"meta\":{\"id\":\"abc-123-uuid\"},\"wiki\":\"enwiki\",\"title\":\"Example page\",\"user\":\"SomeUser\",\"comment\":\"Fixed typo\",\"type\":\"edit\"}";
         let evt = parse_frame(frame).expect("should parse");
         assert_eq!(evt.source, "wikipedia");
         assert_eq!(evt.kind, "edit");
         assert_eq!(evt.summary, "[enwiki] Example page \u{2014} SomeUser: Fixed typo");
+        assert_eq!(evt.id, "abc-123-uuid");
     }
 
     #[test]
@@ -94,6 +111,15 @@ mod tests {
         assert!(evt.summary.contains("(untitled)"));
         assert!(evt.summary.contains("anon"));
         assert!(evt.summary.contains("(no summary)"));
+    }
+
+    #[test]
+    fn missing_meta_id_falls_back_to_a_deterministic_key() {
+        let frame = "event: message\ndata: {\"wiki\":\"enwiki\",\"title\":\"Example page\",\"user\":\"SomeUser\"}";
+        let evt1 = parse_frame(frame).expect("should parse");
+        let evt2 = parse_frame(frame).expect("should parse");
+        assert!(!evt1.id.is_empty());
+        assert_eq!(evt1.id, evt2.id, "same edit fields must yield the same fallback id");
     }
 
     #[test]
