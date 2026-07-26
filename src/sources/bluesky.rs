@@ -57,11 +57,17 @@ fn parse_message(text: &str) -> Option<RawEvent> {
     let handle_fragment = did.rsplit(':').next().unwrap_or(did);
     let short_id: String = handle_fragment.chars().take(10).collect();
 
+    // `rev` is the repo's per-commit revision stamp — unique per commit, so
+    // `did:rev` is a stable idempotency key if Jetstream ever redelivers a
+    // commit across a reconnect.
+    let rev = commit.get("rev").and_then(|x| x.as_str()).unwrap_or("");
+
     Some(RawEvent {
         source: "bluesky",
         kind: "post".to_string(),
         summary: format!("@{short_id}: {}", truncate(text_content, 120)),
         ts_ms: super::now_ms(),
+        id: format!("{did}:{rev}"),
     })
 }
 
@@ -92,6 +98,15 @@ mod tests {
         assert_eq!(evt.kind, "post");
         assert!(evt.summary.starts_with('@'));
         assert!(evt.summary.contains("hello world"));
+        assert_eq!(evt.id, "did:plc:abc123xyz:r1");
+    }
+
+    #[test]
+    fn redelivering_the_same_commit_yields_the_same_id() {
+        let msg = create_post_json("hello world");
+        let evt1 = parse_message(&msg).expect("should parse");
+        let evt2 = parse_message(&msg).expect("should parse");
+        assert_eq!(evt1.id, evt2.id);
     }
 
     #[test]

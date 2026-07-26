@@ -1,4 +1,4 @@
-use crate::engines::event_pulse::{Aggregator, IngestedItem};
+use crate::engines::event_pulse::{Aggregator, Deduper, IngestedItem};
 use crate::event_pulse::{EventPulseRequest, PulseBatch, PulseEvent, TrendingTopic};
 use crate::sources::{self, RawEvent};
 use std::time::{Duration, Instant};
@@ -7,6 +7,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
 const TRENDING_WINDOW_MS: i64 = 30_000;
+// Covers a firehose reconnect/redelivery, not the trending window itself —
+// duplicates from Wikimedia/Jetstream redelivery land within seconds of the
+// original, not minutes later.
+const DEDUP_TTL_MS: i64 = 60_000;
 
 #[derive(Default)]
 pub struct EventPulseServiceImpl;
@@ -108,6 +112,8 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
     drop(raw_tx);
 
     let mut aggregator = Aggregator::new(TRENDING_WINDOW_MS);
+    let mut deduper = Deduper::new(DEDUP_TTL_MS);
+    let mut duplicates_dropped: u64 = 0;
     let mut batch_events: Vec<PulseEvent> = Vec::new();
     let mut batch_seq: u64 = 0;
     let mut ticker = tokio::time::interval(Duration::from_millis(batch_ms));
@@ -121,6 +127,10 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                     Some(r) => r,
                     None => break, // both source tasks ended (they normally retry forever)
                 };
+                if !deduper.check_and_insert(&raw.id, raw.ts_ms) {
+                    duplicates_dropped += 1;
+                    continue; // redelivered event — already counted, don't count or forward it again
+                }
                 aggregator.ingest(&IngestedItem { text: raw.summary.clone(), ts_ms: raw.ts_ms });
                 batch_events.push(PulseEvent {
                     source: raw.source.to_string(),
@@ -148,6 +158,7 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                         total_ingested: aggregator.total_ingested(),
                         is_final: false,
                         error: String::new(),
+                        duplicates_dropped,
                     };
                     if tx.send(Ok(batch)).await.is_err() {
                         return;
@@ -170,6 +181,7 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                     total_ingested: aggregator.total_ingested(),
                     is_final: false,
                     error: String::new(),
+                    duplicates_dropped,
                 };
                 if tx.send(Ok(batch)).await.is_err() {
                     return; // client disconnected — AbortOnDrop cleans up the source tasks
@@ -186,6 +198,7 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
         total_ingested: aggregator.total_ingested(),
         is_final: true,
         error: String::new(),
+        duplicates_dropped,
     };
     let _ = tx.send(Ok(final_batch)).await;
 }

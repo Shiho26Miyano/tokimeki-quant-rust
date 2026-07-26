@@ -85,6 +85,54 @@ impl Aggregator {
     }
 }
 
+/// Time-bounded idempotency filter: drops events whose `id` was already seen
+/// within the last `ttl_ms`. Mirrors the classic "SETNX + TTL" dedup pattern
+/// used against an external store (e.g. Redis), collapsed to a single
+/// process-local HashSet since Event Pulse has exactly one consumer of the
+/// firehose and no concurrent writers to race against.
+///
+/// The TTL only needs to cover the upstream's redelivery window, not the
+/// whole trending window — Wikimedia's EventStreams docs note duplicates are
+/// possible on reconnect, and a firehose resuming after a network blip is the
+/// realistic worst case, not an indefinite replay.
+pub struct Deduper {
+    ttl_ms: i64,
+    seen: HashSet<String>,
+    order: VecDeque<(i64, String)>,
+}
+
+impl Deduper {
+    pub fn new(ttl_ms: i64) -> Self {
+        Deduper {
+            ttl_ms,
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Returns `true` if `id` is new (and records it), `false` if it's a
+    /// duplicate seen within the TTL window as of `ts_ms`.
+    pub fn check_and_insert(&mut self, id: &str, ts_ms: i64) -> bool {
+        self.evict_before(ts_ms - self.ttl_ms);
+        if self.seen.contains(id) {
+            return false;
+        }
+        self.seen.insert(id.to_string());
+        self.order.push_back((ts_ms, id.to_string()));
+        true
+    }
+
+    fn evict_before(&mut self, cutoff_ms: i64) {
+        while let Some((ts, _)) = self.order.front() {
+            if *ts >= cutoff_ms {
+                break;
+            }
+            let (_, id) = self.order.pop_front().unwrap();
+            self.seen.remove(&id);
+        }
+    }
+}
+
 fn tokenize(text: &str, stop_words: &HashSet<&'static str>) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.len() >= 3)
@@ -154,5 +202,33 @@ mod tests {
         assert!(top.iter().all(|(w, _)| w != "and"));
         assert!(top.iter().all(|(w, _)| w != "a"));
         assert!(top.iter().any(|(w, _)| w == "fastcars"));
+    }
+
+    #[test]
+    fn first_sighting_of_an_id_is_accepted() {
+        let mut dedup = Deduper::new(1_000);
+        assert!(dedup.check_and_insert("abc-123", 0));
+    }
+
+    #[test]
+    fn repeat_id_within_ttl_is_rejected() {
+        let mut dedup = Deduper::new(1_000);
+        assert!(dedup.check_and_insert("abc-123", 0));
+        assert!(!dedup.check_and_insert("abc-123", 500));
+    }
+
+    #[test]
+    fn repeat_id_after_ttl_expires_is_accepted_again() {
+        let mut dedup = Deduper::new(1_000);
+        assert!(dedup.check_and_insert("abc-123", 0));
+        // 1_500ms later is past the 1_000ms TTL relative to the new arrival.
+        assert!(dedup.check_and_insert("abc-123", 1_500));
+    }
+
+    #[test]
+    fn distinct_ids_do_not_collide() {
+        let mut dedup = Deduper::new(1_000);
+        assert!(dedup.check_and_insert("a", 0));
+        assert!(dedup.check_and_insert("b", 0));
     }
 }
