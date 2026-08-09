@@ -1,6 +1,8 @@
 use crate::engines::stock_pulse::RawBar;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc::Sender;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 use tokio_tungstenite::tungstenite::Message;
 
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
@@ -12,13 +14,29 @@ fn ws_url() -> String {
     std::env::var("MASSIVE_WS_URL").unwrap_or_else(|_| "wss://socket.massive.com/stocks".to_string())
 }
 
+fn subscribe_message(feed: &str, symbols: &[String]) -> String {
+    let params: Vec<String> = symbols.iter().map(|s| format!("{feed}.{s}")).collect();
+    serde_json::json!({ "action": "subscribe", "params": params.join(",") }).to_string()
+}
+
 /// Connects to Massive's stocks WebSocket, authenticates, subscribes to
-/// `{feed}.{symbol}` for every symbol in `symbols` (`feed` is `"AM"` or
-/// `"A"`), and forwards parsed bars onto `tx`. Runs until the task is
-/// aborted by the caller, reconnecting (and re-subscribing) on any stream
-/// error — mirrors `sources::bluesky::run`'s retry shape.
-pub async fn run(tx: Sender<RawBar>, symbols: Vec<String>, feed: String) {
-    if symbols.is_empty() {
+/// `{feed}.{symbol}` for every symbol currently in `symbols` (`feed` is
+/// `"AM"` or `"A"`), and forwards parsed bars onto `tx`. Runs until the task
+/// is aborted by the caller, reconnecting (and re-subscribing to the full
+/// current symbol set) on any stream error — mirrors
+/// `sources::bluesky::run`'s retry shape.
+///
+/// `symbols` is shared with the hub that owns this connection: the hub adds
+/// to it directly when a new request brings new symbols, and pushes the
+/// incremental addition through `add_rx` so a live connection can send just
+/// the new `subscribe` params instead of tearing down and reconnecting.
+pub async fn run(
+    tx: Sender<RawBar>,
+    symbols: Arc<Mutex<HashSet<String>>>,
+    feed: String,
+    mut add_rx: UnboundedReceiver<Vec<String>>,
+) {
+    if symbols.lock().unwrap().is_empty() {
         eprintln!("[massive_stocks] no symbols requested, nothing to stream");
         return;
     }
@@ -31,7 +49,7 @@ pub async fn run(tx: Sender<RawBar>, symbols: Vec<String>, feed: String) {
     };
 
     loop {
-        if let Err(e) = connect_and_stream(&tx, &symbols, &feed, &api_key).await {
+        if let Err(e) = connect_and_stream(&tx, &symbols, &feed, &api_key, &mut add_rx).await {
             eprintln!("[massive_stocks] stream error: {e}, retrying in {RETRY_DELAY:?}");
         }
         tokio::time::sleep(RETRY_DELAY).await;
@@ -40,9 +58,10 @@ pub async fn run(tx: Sender<RawBar>, symbols: Vec<String>, feed: String) {
 
 async fn connect_and_stream(
     tx: &Sender<RawBar>,
-    symbols: &[String],
+    symbols: &Arc<Mutex<HashSet<String>>>,
     feed: &str,
     api_key: &str,
+    add_rx: &mut UnboundedReceiver<Vec<String>>,
 ) -> Result<(), String> {
     let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url())
         .await
@@ -55,24 +74,43 @@ async fn connect_and_stream(
         .await
         .map_err(|e| e.to_string())?;
 
-    let params: Vec<String> = symbols.iter().map(|s| format!("{feed}.{s}")).collect();
-    let sub_msg = serde_json::json!({ "action": "subscribe", "params": params.join(",") }).to_string();
+    // Reconnects re-subscribe to the *current* full symbol set, not just the
+    // symbols this task started with — the hub may have merged more in since.
+    let snapshot: Vec<String> = symbols.lock().unwrap().iter().cloned().collect();
     write
-        .send(Message::Text(sub_msg.into()))
+        .send(Message::Text(subscribe_message(feed, &snapshot).into()))
         .await
         .map_err(|e| e.to_string())?;
 
-    while let Some(msg) = read.next().await {
-        let msg = msg.map_err(|e| e.to_string())?;
-        if let Message::Text(text) = msg {
-            for bar in parse_message(text.as_str(), feed) {
-                if tx.send(bar).await.is_err() {
-                    return Ok(()); // receiver gone, nothing left to do
+    loop {
+        tokio::select! {
+            msg = read.next() => {
+                let msg = match msg {
+                    Some(m) => m.map_err(|e| e.to_string())?,
+                    None => return Err("stream ended".to_string()),
+                };
+                if let Message::Text(text) = msg {
+                    for bar in parse_message(text.as_str(), feed) {
+                        if tx.send(bar).await.is_err() {
+                            return Ok(()); // receiver gone, nothing left to do
+                        }
+                    }
+                }
+            }
+            added = add_rx.recv() => {
+                match added {
+                    Some(new_symbols) if !new_symbols.is_empty() => {
+                        write
+                            .send(Message::Text(subscribe_message(feed, &new_symbols).into()))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Some(_) => {}
+                    None => {} // hub dropped the sender; keep streaming on the existing symbol set
                 }
             }
         }
     }
-    Err("stream ended".to_string())
 }
 
 /// Massive delivers each frame as a JSON array of events (status frames and
