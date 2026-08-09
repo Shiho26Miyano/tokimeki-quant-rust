@@ -1,7 +1,8 @@
 use crate::engines::stock_pulse::{RawBar, Tracker};
-use crate::sources;
+use crate::sources::hub::StockPulseHub;
 use crate::stock_pulse::{Mover, StockPulseBatch, StockPulseRequest, SymbolMetrics};
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -28,9 +29,12 @@ impl crate::stock_pulse::stock_pulse_service_server::StockPulseService for Stock
     }
 }
 
-/// Aborts the spawned Massive WebSocket task when dropped, so a disconnected
-/// client (or a max_bars cutoff) never leaves that connection running in the
-/// background forever. Mirrors `services::event_pulse::AbortOnDrop`.
+/// Aborts this request's forwarding task when dropped, so a disconnected
+/// client (or a max_bars cutoff) never leaves it running in the background
+/// forever. The Massive WebSocket connection itself lives in
+/// `sources::hub::StockPulseHub`, shared across requests for the same feed,
+/// and is torn down on the hub's own grace-period timer instead. Mirrors
+/// `services::event_pulse::AbortOnDrop`.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -79,11 +83,26 @@ async fn run_pulse(req: &StockPulseRequest, tx: &mpsc::Sender<Result<StockPulseB
     let top_n = if req.top_n > 0 { req.top_n as usize } else { 5 };
     let max_bars = if req.max_bars > 0 { req.max_bars as u64 } else { u64::MAX };
 
+    let hub = StockPulseHub::global();
+    let mut hub_rx = hub.subscribe(&req.symbols, &feed);
+
     let (raw_tx, mut raw_rx) = mpsc::channel::<RawBar>(512);
-    let symbols = req.symbols.clone();
-    let feed_for_task = feed.clone();
     let handle = tokio::spawn(async move {
-        sources::massive_stocks::run(raw_tx, symbols, feed_for_task).await;
+        loop {
+            match hub_rx.recv().await {
+                Ok(bar) => {
+                    if raw_tx.send(bar).await.is_err() {
+                        break; // this request's tracking loop is gone
+                    }
+                }
+                // A slow consumer fell behind the broadcast channel's ring
+                // buffer — just skip ahead rather than erroring the stream out.
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    eprintln!("[stock_pulse] consumer lagged, dropped {n} bars");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
     });
     let _guard = AbortOnDrop(handle);
 

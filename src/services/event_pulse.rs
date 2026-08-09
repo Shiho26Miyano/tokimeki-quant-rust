@@ -1,8 +1,12 @@
 use crate::engines::event_pulse::{Aggregator, Deduper, IngestedItem};
 use crate::engines::sentiment;
 use crate::event_pulse::{EventPulseRequest, PulseBatch, PulseEvent, TrendingTopic};
-use crate::sources::{self, RawEvent};
+use crate::sources::hub::EventPulseHub;
+use crate::sources::RawEvent;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -35,9 +39,13 @@ impl crate::event_pulse::event_pulse_service_server::EventPulseService for Event
     }
 }
 
-/// Aborts every spawned source task when dropped, so a disconnected client (or a
-/// max_events cutoff) can never leave a Wikipedia/Bluesky connection running in
-/// the background forever.
+/// Aborts every per-request forwarding task when dropped, so a disconnected
+/// client (or a max_events cutoff) can never leave one running in the
+/// background forever. The upstream Wikipedia/Bluesky/StackOverflow
+/// connections themselves live in `sources::hub::EventPulseHub`, shared
+/// across requests, and outlive any single forwarding task's abort — the hub
+/// tears them down on its own grace-period timer once the last subscriber
+/// (tracked via `HubReceiver`'s drop) goes away.
 struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
 
 impl Drop for AbortOnDrop {
@@ -125,25 +133,32 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
         u64::MAX
     };
 
+    let hub = EventPulseHub::global();
     let (raw_tx, mut raw_rx) = mpsc::channel::<RawEvent>(512);
     let mut handles = Vec::new();
+    let lag_dropped = Arc::new(AtomicU64::new(0));
 
-    if wanted.iter().any(|s| s == "wikipedia") {
+    for source in &wanted {
+        let mut hub_rx = hub.subscribe(source);
         let t = raw_tx.clone();
+        let lag = lag_dropped.clone();
         handles.push(tokio::spawn(async move {
-            sources::wikipedia::run(t).await;
-        }));
-    }
-    if wanted.iter().any(|s| s == "bluesky") {
-        let t = raw_tx.clone();
-        handles.push(tokio::spawn(async move {
-            sources::bluesky::run(t).await;
-        }));
-    }
-    if wanted.iter().any(|s| s == "stackoverflow") {
-        let t = raw_tx.clone();
-        handles.push(tokio::spawn(async move {
-            sources::stackoverflow::run(t).await;
+            loop {
+                match hub_rx.recv().await {
+                    Ok(evt) => {
+                        if t.send(evt).await.is_err() {
+                            break; // this request's aggregation loop is gone
+                        }
+                    }
+                    // A slow consumer fell behind the broadcast channel's ring
+                    // buffer — surface the drop count instead of erroring the
+                    // whole stream out.
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        lag.fetch_add(n, Ordering::Relaxed);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }));
     }
     let _guard = AbortOnDrop(handles);
@@ -201,6 +216,7 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                         duplicates_dropped,
                         avg_sentiment_score,
                         accelerating,
+                        lag_dropped: lag_dropped.load(Ordering::Relaxed),
                     };
                     if tx.send(Ok(batch)).await.is_err() {
                         return;
@@ -225,6 +241,7 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
                     duplicates_dropped,
                     avg_sentiment_score,
                     accelerating,
+                    lag_dropped: lag_dropped.load(Ordering::Relaxed),
                 };
                 if tx.send(Ok(batch)).await.is_err() {
                     return; // client disconnected — AbortOnDrop cleans up the source tasks
@@ -246,6 +263,7 @@ async fn run_pulse(req: &EventPulseRequest, tx: &mpsc::Sender<Result<PulseBatch,
         duplicates_dropped,
         avg_sentiment_score: final_avg_sentiment_score,
         accelerating: vec![],
+        lag_dropped: lag_dropped.load(Ordering::Relaxed),
     };
     let _ = tx.send(Ok(final_batch)).await;
 }

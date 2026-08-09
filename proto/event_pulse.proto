@@ -40,6 +40,9 @@ message PulseBatch {
   repeated TrendingTopic accelerating = 10; // same window as `trending`, but ranked by velocity —
                                              // surfaces topics that are heating up, even ones with a
                                              // low absolute count so far
+  uint64 lag_dropped = 11; // events dropped because this request's consumer fell behind the shared
+                            // ingestion hub's broadcast buffer (see sources::hub) — distinct from
+                            // duplicates_dropped, which is upstream redelivery, not backpressure
 }
 
 service EventPulseService {
